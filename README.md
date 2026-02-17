@@ -19,7 +19,7 @@ mode: invite          # "invite" (standard) or "admin" (Synapse admin API force-
 users: []             # User list (e.g., ["@alice:example.com", "@bob:example.com"])
 rooms: []             # Room list (e.g., ["#general:example.com", "!abc123:example.com"])
 allowed_users: []     # Who can run commands (empty = anyone)
-delay: 4.0            # Seconds to wait between each invite (rate limit throttling)
+delay: 1.0            # Seconds to wait between each invite (rate limit throttling)
 ```
 
 ### Modes
@@ -49,7 +49,7 @@ delay: 4.0            # Seconds to wait between each invite (rate limit throttli
 
 The plugin includes built-in rate limit handling:
 
-- A configurable `delay` (default 4.0s) is applied between each invite to avoid hitting server rate limits.
+- A configurable `delay` (default 1.0s) is applied between each invite to avoid hitting server rate limits.
 - If the server returns a 429 (Too Many Requests), the plugin automatically retries up to 5 times with exponential backoff.
 
 Increase `delay` if you still encounter rate limits, or decrease it if your server is more permissive.
