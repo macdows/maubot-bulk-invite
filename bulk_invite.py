@@ -1,17 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import quote
 
 from maubot import Plugin, MessageEvent
 from maubot.handlers import command
 from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from mautrix.types import RoomID, UserID
-from mautrix.errors import MatrixRequestError, MForbidden
 
 
 class Config(BaseProxyConfig):
     def do_update(self, helper: ConfigUpdateHelper) -> None:
-        helper.copy("mode")
+        helper.copy("homeserver")
         helper.copy("users")
         helper.copy("rooms")
         helper.copy("allowed_users")
@@ -23,7 +23,7 @@ class SynapseAdminPath:
         self.path = path
 
     def __truediv__(self, other: str) -> SynapseAdminPath:
-        return SynapseAdminPath(f"{self.path}/{other}")
+        return SynapseAdminPath(f"{self.path}/{quote(str(other), safe='')}")
 
     def __repr__(self) -> str:
         return self.path
@@ -42,6 +42,12 @@ class BulkInviteBot(Plugin):
 
     async def start(self) -> None:
         self.config.load_and_update()
+        self._cancel: bool = False
+        self._task: asyncio.Task | None = None
+
+    async def stop(self) -> None:
+        if self._task and not self._task.done():
+            self._task.cancel()
 
     def _is_allowed(self, sender: UserID) -> bool:
         allowed = self.config["allowed_users"]
@@ -56,73 +62,71 @@ class BulkInviteBot(Plugin):
         return resp.room_id
 
     async def _do_invite(self, user: UserID, room: RoomID) -> str:
-        for attempt in range(5):
-            try:
-                if self.config["mode"] == "admin":
-                    return await self._admin_join(user, room)
-                await self.client.invite_user(room, user)
-                return "ok"
-            except MForbidden as e:
-                if "already in the room" in str(e).lower():
+        try:
+            homeserver = self.config["homeserver"]
+            path = SYNAPSE_ADMIN / "join" / room
+            url = f"https://{homeserver}/{path}"
+            self.log.debug(f"Admin join URL: {url}")
+            resp = await self.http.post(
+                url,
+                json={"user_id": user},
+                headers={"Authorization": f"Bearer {self.client.api.token}"},
+            )
+            if not resp.ok:
+                body = await resp.text()
+                if "already in the room" in body.lower():
                     return "already_joined"
-                return f"error: {e}"
-            except MatrixRequestError as e:
-                msg = str(e)
-                if "already in the room" in msg.lower():
-                    return "already_joined"
-                if e.http_status == 429:
-                    retry_after = getattr(e, "retry_after_ms", None)
-                    wait = (retry_after / 1000.0) if retry_after else (2 ** attempt)
-                    self.log.warning(f"Rate limited inviting {user} to {room}, retrying in {wait:.1f}s")
-                    await asyncio.sleep(wait)
-                    continue
-                return f"error: {e}"
-            except Exception as e:
-                return f"error: {e}"
-        return f"error: rate limited after 5 retries"
-
-    async def _admin_join(self, user: UserID, room: RoomID) -> str:
-        await self.client.api.request(
-            "POST",
-            SYNAPSE_ADMIN / "join" / room,
-            content={"user_id": user},
-        )
-        return "ok"
+                return f"error: admin join failed ({resp.status}): {body}"
+            return "ok"
+        except Exception as e:
+            return f"error: {e}"
 
     async def _bulk_invite(self, users: list[str], rooms: list[str]) -> str:
-        delay = self.config["delay"]
-        ok = 0
-        skipped = 0
-        errors: list[str] = []
-        first = True
+        self._cancel = False
+        try:
+            delay = self.config["delay"]
+            ok = 0
+            skipped = 0
+            cancelled = False
+            errors: list[str] = []
+            first = True
 
-        for room_str in rooms:
-            try:
-                room_id = await self._resolve_room(room_str)
-            except Exception as e:
-                errors.append(f"Failed to resolve {room_str}: {e}")
-                continue
+            for room_str in rooms:
+                if self._cancel:
+                    cancelled = True
+                    break
+                try:
+                    room_id = await self._resolve_room(room_str)
+                except Exception as e:
+                    errors.append(f"Failed to resolve {room_str}: {e}")
+                    continue
 
-            for user in users:
-                if not first and delay > 0:
-                    await asyncio.sleep(delay)
-                first = False
-                result = await self._do_invite(UserID(user), room_id)
-                if result == "ok":
-                    ok += 1
-                elif result == "already_joined":
-                    skipped += 1
-                else:
-                    errors.append(f"{user} -> {room_str}: {result}")
+                for user in users:
+                    if not first and delay > 0:
+                        await asyncio.sleep(delay)
+                    first = False
+                    result = await self._do_invite(UserID(user), room_id)
+                    if result == "ok":
+                        ok += 1
+                    elif result == "already_joined":
+                        skipped += 1
+                    else:
+                        errors.append(f"{user} -> {room_str}: {result}")
+                    if self._cancel:
+                        cancelled = True
+                        break
 
-        lines = [f"**Bulk invite complete:** {ok} invited, {skipped} already joined, {len(errors)} errors"]
-        if errors:
-            shown = errors[:20]
-            for err in shown:
-                lines.append(f"- {err}")
-            if len(errors) > 20:
-                lines.append(f"- ... and {len(errors) - 20} more errors")
-        return "\n".join(lines)
+            status = "**Bulk invite stopped:**" if cancelled else "**Bulk invite complete:**"
+            lines = [f"{status} {ok} invited, {skipped} already joined, {len(errors)} errors"]
+            if errors:
+                shown = errors[:20]
+                for err in shown:
+                    lines.append(f"- {err}")
+                if len(errors) > 20:
+                    lines.append(f"- ... and {len(errors) - 20} more errors")
+            return "\n".join(lines)
+        finally:
+            self._task = None
 
     @command.new(name="bulk-invite", require_subcommand=True)
     async def bulk_invite(self, evt: MessageEvent) -> None:
@@ -140,8 +144,13 @@ class BulkInviteBot(Plugin):
             await evt.reply("No users or rooms configured. Set them in the plugin config.")
             return
 
+        if self._task and not self._task.done():
+            await evt.reply("A bulk invite is already running. Use `!bulk-invite cancel` first.")
+            return
+
         await evt.reply(f"Starting bulk invite: {len(users)} users x {len(rooms)} rooms...")
-        report = await self._bulk_invite(users, rooms)
+        self._task = asyncio.create_task(self._bulk_invite(users, rooms))
+        report = await self._task
         await evt.reply(report)
 
     @bulk_invite.subcommand("invite", help="Invite specific users to a room: !bulk-invite invite <room> <user1> [user2...]")
@@ -159,9 +168,26 @@ class BulkInviteBot(Plugin):
         room = parts[0]
         users = parts[1:]
 
+        if self._task and not self._task.done():
+            await evt.reply("A bulk invite is already running. Use `!bulk-invite cancel` first.")
+            return
+
         await evt.reply(f"Inviting {len(users)} user(s) to {room}...")
-        report = await self._bulk_invite(users, [room])
+        self._task = asyncio.create_task(self._bulk_invite(users, [room]))
+        report = await self._task
         await evt.reply(report)
+
+    @bulk_invite.subcommand("cancel", help="Cancel a running bulk invite")
+    async def cancel(self, evt: MessageEvent) -> None:
+        if not self._is_allowed(evt.sender):
+            await evt.reply("You are not allowed to use this command.")
+            return
+        if not self._task or self._task.done():
+            await evt.reply("No bulk invite is currently running.")
+            return
+        self._cancel = True
+        self.log.warning(f"Bulk invite stop requested by {evt.sender}")
+        await evt.reply("Stopping bulk invite after current operation...")
 
     @bulk_invite.subcommand("status", help="Show current config summary")
     async def status(self, evt: MessageEvent) -> None:
@@ -169,13 +195,11 @@ class BulkInviteBot(Plugin):
             await evt.reply("You are not allowed to use this command.")
             return
 
-        mode = self.config["mode"]
         users = self.config["users"]
         rooms = self.config["rooms"]
         allowed = self.config["allowed_users"]
 
         lines = [
-            f"**Mode:** {mode}",
             f"**Users:** {len(users)} configured",
             f"**Rooms:** {len(rooms)} configured",
             f"**Allowed users:** {'anyone' if not allowed else ', '.join(allowed)}",

@@ -33,6 +33,7 @@ delay: 4.0            # Seconds to wait between each invite (rate limit throttli
 |---------|-------------|
 | `!bulk-invite run` | Invite all configured users to all configured rooms |
 | `!bulk-invite invite <room> <user1> [user2...]` | Ad-hoc invite specific users to a room |
+| `!bulk-invite stop` | Stop a running bulk invite |
 | `!bulk-invite status` | Show current configuration summary |
 
 ### Examples
@@ -41,6 +42,7 @@ delay: 4.0            # Seconds to wait between each invite (rate limit throttli
 !bulk-invite status
 !bulk-invite invite #general:example.com @alice:example.com @bob:example.com
 !bulk-invite run
+!bulk-invite stop
 ```
 
 ## Rate Limiting

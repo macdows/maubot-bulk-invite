@@ -1,6 +1,6 @@
 maubot: 0.1.0
 id: app.cliquers.bulkinvite
-version: 1.0.0
+version: 1.3.0
 license: MIT
 modules:
   - bulk_invite
