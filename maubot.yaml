@@ -1,0 +1,11 @@
+maubot: 0.1.0
+id: app.cliquers.bulkinvite
+version: 0.1.0
+license: MIT
+modules:
+- bulk_invite
+
+main_class: BulkInviteManager
+config: true
+extra_files:
+- base-config.yaml
